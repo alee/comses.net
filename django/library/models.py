@@ -1448,6 +1448,7 @@ class Codebase(index.Indexed, ModeratedContent, ClusterableModel):
 
     @transaction.atomic
     def get_or_create_draft(self, initial_version: str | None = None, submitter=None):
+        Codebase.objects.select_for_update().get(pk=self.pk)
         existing_draft = self.releases.filter(status=CodebaseRelease.Status.DRAFT).first()
         if existing_draft:
             return existing_draft
@@ -1552,7 +1553,7 @@ class Codebase(index.Indexed, ModeratedContent, ClusterableModel):
 
     def save(self, rebuild_metadata=True, rebuild_release_metadata=True, **kwargs):
         """save the codebase and optionally rebuild metadata by updating codemeta_snapshot.
-        If rebuild_release_metadata is True, all internal releases will be saved to trigger metadata updates
+        If rebuild_release_metadata is True, refresh internal releases and published imported releases.
         """
         if rebuild_metadata and self.pk:
             logger.debug("Building codemeta for codebase: %s", self)
@@ -1561,8 +1562,8 @@ class Codebase(index.Indexed, ModeratedContent, ClusterableModel):
         # saving releases will trigger metadata rebuilding and updating
         # the fs and git mirror if one exists
         if rebuild_metadata and rebuild_release_metadata:
-            for release in self.releases.internal():
-                release.save(rebuild_metadata=True)
+            for release in self.releases.internal() | self.releases.public():
+                release.save(update_fields=["codemeta_snapshot", "last_modified"])
 
     @classmethod
     def get_indexed_objects(cls):
