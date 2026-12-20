@@ -8,12 +8,13 @@ from core.models import Event, Job, MemberProfile
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core.management.base import BaseCommand, CommandError
-from django.db.models import Count, Max, Q
+from django.db.models import Max
 from library.models import (
     Codebase,
     CodebaseRelease,
     CodebaseReleaseDownload,
     PeerReview,
+    ReleaseContributor,
 )
 
 
@@ -54,12 +55,11 @@ class Command(BaseCommand):
             writer.writerow([from_date, to_date, total])
 
     def export_full_member_totals(self, directory, members_since):
-        counts = {"total_full_members": Count("pk")}
+        cutoff = datetime.combine(members_since, time.min, tzinfo=UTC) if members_since is not None else None
+        counts = MemberProfile.objects.full_members().membership_totals(signup_start=cutoff)
+        totals = {"total_full_members": counts["total"]}
         if members_since is not None:
-            cutoff = datetime.combine(members_since, time.min, tzinfo=UTC)
-            counts["full_members_joined_since"] = Count("pk", filter=Q(user__date_joined__gte=cutoff))
-        totals = MemberProfile.objects.full_members().aggregate(**counts)
-        if members_since is not None:
+            totals["full_members_joined_since"] = counts["signups"]
             totals["account_joined_since"] = members_since
         with open(os.path.join(directory, "total_full_members.csv"), "w", newline="") as out:
             writer = csv.DictWriter(out, fieldnames=list(totals))
@@ -67,52 +67,49 @@ class Command(BaseCommand):
             writer.writerow(totals)
 
     def export_release_download_statistics(self, downloads, dest):
+        counts = {row["release_id"]: row["count"] for row in downloads.counts_by("release_id").iterator()}
         releases = (
-            CodebaseRelease.objects.filter(id__in=downloads.values_list("release_id", flat=True))
-            .prefetch_related("codebase")
-            .only("version_number", "codebase__identifier")
-            .in_bulk()
+            CodebaseRelease.objects.select_related("codebase")
+            .only("version_number", "codebase_id", "codebase__identifier")
+            .with_release_contributors(ReleaseContributor.objects.order_by("index"))
+            .in_bulk(counts)
         )
-        results = downloads.values("release_id").annotate(count=Count("*")).order_by("-count")
         with open(dest, "w", newline="") as f:
             fieldnames = ["url", "count", "authors"]
             writer = csv.DictWriter(f, fieldnames=fieldnames)
             writer.writeheader()
-            for result in results.iterator():
-                release = releases[result.get("release_id")]
-                authors = ", ".join([c.contributor.get_full_name() for c in release.index_ordered_release_contributors])
+            for release_id, count in counts.items():
+                release = releases[release_id]
+                authors = ", ".join(c.contributor.get_full_name() for c in release.codebase_contributors.all())
                 writer.writerow(
                     {
                         "url": release.get_absolute_url(),
-                        "count": result["count"],
+                        "count": count,
                         "authors": authors,
                     }
                 )
 
     def export_codebase_download_statistics(self, downloads, dest):
-        codebases = (
-            Codebase.objects.filter(releases__id__in=downloads.values_list("release_id", flat=True))
-            .prefetch_related("releases")
-            .only("identifier", "title")
-            .in_bulk()
-        )
-        results = downloads.values("release__codebase__id").annotate(count=Count("*")).order_by("-count")
+        counts = {
+            row["release__codebase_id"]: row["count"] for row in downloads.counts_by("release__codebase_id").iterator()
+        }
+        codebases = Codebase.objects.only("identifier", "title", "doi").in_bulk(counts)
         with open(dest, "w", newline="") as f:
             fieldnames = ["url", "count", "title"]
             writer = csv.DictWriter(f, fieldnames=fieldnames)
             writer.writeheader()
-            for result in results.iterator():
-                codebase = codebases[result["release__codebase__id"]]
+            for codebase_id, count in counts.items():
+                codebase = codebases[codebase_id]
                 writer.writerow(
                     {
                         "url": codebase.permanent_url,
-                        "count": result["count"],
+                        "count": count,
                         "title": codebase.title,
                     }
                 )
 
     def export_ip_download_statistics(self, downloads, dest):
-        results = downloads.values("ip_address").annotate(count=Count("*")).order_by("-count")
+        results = downloads.counts_by("ip_address")
         with open(dest, "w", newline="") as f:
             fieldnames = ["ip_address", "count"]
             writer = csv.DictWriter(f, fieldnames=fieldnames)
@@ -276,9 +273,7 @@ class Command(BaseCommand):
         aggregations = {aggregation.strip() for aggregation in options["aggregations"].split(",")}
 
         os.makedirs(directory, exist_ok=True)
-        downloads = CodebaseReleaseDownload.objects.filter(
-            release__in=CodebaseRelease.objects.public(), date_created__range=(start, end)
-        )
+        downloads = CodebaseReleaseDownload.objects.for_published_releases().recorded_between(start, end)
         if "download-total" in aggregations:
             self.export_download_total(downloads, directory, from_date, to_date)
         if "full-members" in aggregations:
